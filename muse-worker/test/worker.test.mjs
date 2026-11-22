@@ -39,7 +39,7 @@ test('chat conversion preserves history, trims prioritized tools and renames sel
     tool_choice: { type: 'function', function: { name: 'read_file' } } });
   assert.equal(payload.model, 'muse-spark-1.3-contributor');
   assert.equal(payload.instructions, 'rule\n\nextra');
-  assert.equal(payload.max_output_tokens, 4096);
+  assert.equal(payload.max_output_tokens, 16384);
   assert.deepEqual(payload.input.slice(-2), [{ type: 'function_call', call_id: 'c1', name: 'client_read_file', arguments: '{"p":1}' },
     { type: 'function_call_output', call_id: 'c1', output: 'result' }]);
   assert.deepEqual(payload.tools.map(t => t.name), ['repl', 'client_read_file', 'client_bash', 'client_write_file', 'client_edit_file']);
@@ -147,6 +147,57 @@ test('SSE incomplete maps to length and preserves explicit error events', async 
   globalThis.fetch = async () => new Response(sse('data: ' + JSON.stringify(event) + '\n\n'), { headers: { 'content-type': 'text/event-stream' } });
   const r = await worker.fetch(req('/v1/chat/completions', { stream: true, messages: [] }), env);
   const text = await r.text(); assert.match(text, /"finish_reason":"length"/); assert.match(text, /\[DONE\]/);
+});
+
+test('non-stream continues after max_output_tokens and merges segments', async () => {
+  const calls = [];
+  globalThis.fetch = async (_url, options) => {
+    calls.push(JSON.parse(options.body));
+    if (calls.length === 1) return upstreamJSON({ id: 'r1', status: 'incomplete',
+      incomplete_details: { reason: 'max_output_tokens' },
+      output: [{ type: 'message', content: [{ type: 'output_text', text: 'A' }] }],
+      usage: { input_tokens: 2, output_tokens: 3, total_tokens: 5 } });
+    return upstreamJSON({ id: 'r2', status: 'completed',
+      output: [{ type: 'message', content: [{ type: 'output_text', text: 'B' }] }],
+      usage: { input_tokens: 4, output_tokens: 5, total_tokens: 9 } });
+  };
+  const r = await worker.fetch(req('/v1/chat/completions', { messages: [] }), env);
+  const j = await r.json();
+  assert.equal(j.choices[0].message.content, 'AB');
+  assert.equal(j.choices[0].finish_reason, 'stop');
+  assert.deepEqual(j.usage, { prompt_tokens: 6, completion_tokens: 8, total_tokens: 14 });
+  assert.equal(calls[1].previous_response_id, 'r1');
+  assert.equal(calls[1].input, 'Continue exactly where you left off. Do not repeat content.');
+});
+
+test('streaming continues after max_output_tokens and joins deltas', async () => {
+  const segments = [
+    [{ type: 'response.created', response: { id: 'r1' } },
+     { type: 'response.output_text.delta', delta: 'A' },
+     { type: 'response.incomplete', response: { id: 'r1', status: 'incomplete',
+       incomplete_details: { reason: 'max_output_tokens' },
+       usage: { input_tokens: 2, output_tokens: 3, total_tokens: 5 } } }],
+    [{ type: 'response.created', response: { id: 'r2' } },
+     { type: 'response.output_text.delta', delta: 'B' },
+     { type: 'response.completed', response: { id: 'r2', status: 'completed',
+       usage: { input_tokens: 4, output_tokens: 5, total_tokens: 9 } } }]
+  ];
+  const calls = [];
+  globalThis.fetch = async (_url, options) => {
+    calls.push(JSON.parse(options.body));
+    const events = segments[calls.length - 1];
+    return new Response(sse(events.map(e => 'data: ' + JSON.stringify(e) + '\n\n').join('') + 'data: [DONE]\n\n'),
+      { headers: { 'content-type': 'text/event-stream' } });
+  };
+  const r = await worker.fetch(req('/v1/chat/completions', { stream: true, messages: [] }), env);
+  const out = []; for await (const e of readSSE(r.body.getReader())) out.push(JSON.parse(e));
+  const text = out.filter(e => e.choices?.[0]?.delta?.content).map(e => e.choices[0].delta.content).join('');
+  const finish = out.find(e => e.choices?.[0]?.finish_reason);
+  assert.equal(text, 'AB');
+  assert.equal(finish.choices[0].finish_reason, 'stop');
+  assert.deepEqual(finish.usage, { prompt_tokens: 6, completion_tokens: 8, total_tokens: 14 });
+  assert.equal(calls[1].previous_response_id, 'r1');
+  assert.equal(calls[1].input, 'Continue exactly where you left off. Do not repeat content.');
 });
 
 test('SSE accepts multiple small events in a single large network chunk', async () => {

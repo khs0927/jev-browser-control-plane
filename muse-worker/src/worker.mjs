@@ -6,6 +6,9 @@ const PRIORITY = ['repl', 'read_file', 'bash', 'write_file', 'edit_file', 'webfe
   'websearch', 'get_time', 'memory_search', 'history_search', 'message_agent',
   'search_tools', 'bash_interact'];
 const encoder = new TextEncoder();
+const MAX_TOKENS = 16384;
+const MAX_CONTINUATIONS = 3;
+const CONTINUATION_PROMPT = 'Continue exactly where you left off. Do not repeat content.';
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
@@ -106,7 +109,7 @@ export function chatToResponses(req) {
 
   const rawMax = req.max_tokens || req.max_completion_tokens || req.max_output_tokens;
   const number = Number(rawMax);
-  const maxTokens = rawMax && Number.isFinite(number) ? Math.max(Math.trunc(number), 4096) : 4096;
+  const maxTokens = rawMax && Number.isFinite(number) ? Math.max(Math.trunc(number), MAX_TOKENS) : MAX_TOKENS;
   const payload = { model, input: input.length ? input : '',
     reasoning: { effort: req.reasoning_effort || 'high' }, max_output_tokens: maxTokens, stream: false };
   if (instructions.length) payload.instructions = instructions.join('\n\n');
@@ -132,6 +135,28 @@ const finishOf = (response, hadTools) => {
   }
   return hadTools ? 'tool_calls' : 'stop';
 };
+const maxTokensIncomplete = response => response?.status === 'incomplete' &&
+  response.incomplete_details?.reason === 'max_output_tokens';
+const continuationPayload = (payload, previousId) => ({
+  ...payload, previous_response_id: previousId, input: CONTINUATION_PROMPT
+});
+const mergeResponses = (first, next) => ({
+  ...first,
+  output: [...(first.output || []), ...(next.output || [])],
+  usage: {
+    input_tokens: (first.usage?.input_tokens || 0) + (next.usage?.input_tokens || 0),
+    output_tokens: (first.usage?.output_tokens || 0) + (next.usage?.output_tokens || 0),
+    total_tokens: (first.usage?.total_tokens || 0) + (next.usage?.total_tokens || 0)
+  },
+  status: next.status,
+  incomplete_details: next.incomplete_details,
+  error: next.error
+});
+const addUsage = (a, b) => ({
+  prompt_tokens: (a?.prompt_tokens || 0) + (b?.prompt_tokens || 0),
+  completion_tokens: (a?.completion_tokens || 0) + (b?.completion_tokens || 0),
+  total_tokens: (a?.total_tokens || 0) + (b?.total_tokens || 0)
+});
 
 export function responsesToChat(response, model, names = new Map()) {
   let text = '';
@@ -204,9 +229,9 @@ export async function* readSSE(reader) {
   }
 }
 
-async function* chatEvents(reader, model, names, secrets) {
+async function* chatEvents(reader, model, names, secrets, nextResponse) {
   let id = 'chatcmpl-muse', created = Math.floor(Date.now() / 1000);
-  let started = false, hadTools = false, toolIndex = 0;
+  let started = false, hadTools = false, toolIndex = 0, usage = null;
   const chunk = (delta, finish = null, usage) => {
     const result = { id, object: 'chat.completion.chunk', created, model,
       choices: [{ index: 0, delta, finish_reason: finish }] };
@@ -215,41 +240,66 @@ async function* chatEvents(reader, model, names, secrets) {
   };
   const streamError = detail => `data: ${JSON.stringify({ error: redact(detail, secrets) })}\n\ndata: [DONE]\n\n`;
   try {
-    for await (const data of readSSE(reader)) {
-      const event = JSON.parse(data);
-      if (!isObject(event)) throw new Error('invalid upstream event');
-      if (event.type === 'response.created' && !started) {
-        id = event.response?.id || id;
-        created = Number.isFinite(event.response?.created_at) ? Math.trunc(event.response.created_at) : created;
-        model = event.response?.model || model;
-      } else if (event.type === 'response.output_text.delta' && event.delta) {
-        if (!started) { started = true; yield chunk({ role: 'assistant' }); }
-        yield chunk({ content: event.delta });
-      } else if (event.type === 'response.output_item.done' && event.item?.type === 'function_call') {
-        if (!started) { started = true; yield chunk({ role: 'assistant' }); }
-        hadTools = true;
-        const item = event.item;
-        yield chunk({ tool_calls: [{ index: toolIndex++, id: item.call_id || item.id, type: 'function',
-          function: { name: restore(item.name, names), arguments: item.arguments ?? '{}' } }] });
-      } else if (event.type === 'response.completed' || event.type === 'response.incomplete') {
-        if (!started) { started = true; yield chunk({ role: 'assistant' }); }
-        yield chunk({}, finishOf(event.response, hadTools), usageOf(event.response?.usage));
-        yield 'data: [DONE]\n\n';
-        return;
-      } else if (event.type === 'response.failed' || event.type === 'error') {
-        yield streamError(event.response?.error || event.error || { message: 'upstream stream failed' });
+    for (let segment = 0; ; segment++) {
+      let terminal = null;
+      for await (const data of readSSE(reader)) {
+        const event = JSON.parse(data);
+        if (!isObject(event)) throw new Error('invalid upstream event');
+        if (event.type === 'response.created' && !started) {
+          id = event.response?.id || id;
+          created = Number.isFinite(event.response?.created_at) ? Math.trunc(event.response.created_at) : created;
+          model = event.response?.model || model;
+        } else if (event.type === 'response.output_text.delta' && event.delta) {
+          if (!started) { started = true; yield chunk({ role: 'assistant' }); }
+          yield chunk({ content: event.delta });
+        } else if (event.type === 'response.output_item.done' && event.item?.type === 'function_call') {
+          if (!started) { started = true; yield chunk({ role: 'assistant' }); }
+          hadTools = true;
+          const item = event.item;
+          yield chunk({ tool_calls: [{ index: toolIndex++, id: item.call_id || item.id, type: 'function',
+            function: { name: restore(item.name, names), arguments: item.arguments ?? '{}' } }] });
+        } else if (event.type === 'response.completed' || event.type === 'response.incomplete') {
+          terminal = event.response || {};
+          usage = addUsage(usage, usageOf(terminal.usage));
+        } else if (event.type === 'response.failed' || event.type === 'error') {
+          yield streamError(event.response?.error || event.error || { message: 'upstream stream failed' });
+          return;
+        }
+      }
+      if (!terminal) {
+        yield streamError({ message: 'upstream stream ended before completion' });
         return;
       }
+      if (maxTokensIncomplete(terminal) && segment < MAX_CONTINUATIONS && terminal.id) {
+        const response = await nextResponse(terminal.id);
+        if (response) {
+          reader = response.body.getReader();
+          continue;
+        }
+      }
+      if (!started) { started = true; yield chunk({ role: 'assistant' }); }
+      yield chunk({}, finishOf(terminal, hadTools), usage);
+      yield 'data: [DONE]\n\n';
+      return;
     }
-    yield streamError({ message: 'upstream stream ended before completion' });
   } catch {
     yield streamError({ message: 'invalid or interrupted upstream stream' });
   }
 }
 
-function streamChat(upstream, model, names, secrets) {
+function streamChat(upstream, model, names, secrets, payload, env, signal) {
   const reader = upstream.body.getReader();
-  const iterator = chatEvents(reader, model, names, secrets);
+  const nextResponse = async previousId => {
+    const response = await callUpstream('POST', '/v1/responses',
+      continuationPayload({ ...payload, stream: true }, previousId), env, secrets, signal);
+    if (response.status !== 200 || !response.body ||
+        !/^text\/event-stream(?:\s*;|\s*$)/i.test(response.headers.get('content-type') || '')) {
+      await response.body?.cancel();
+      return null;
+    }
+    return response;
+  };
+  const iterator = chatEvents(reader, model, names, secrets, nextResponse);
   let cancelled = false;
   const body = new ReadableStream({
     async pull(controller) {
@@ -384,14 +434,25 @@ export default {
         try { await upstream.body?.cancel(); } catch { /* already closed */ }
         return error('invalid upstream stream', 502);
       }
-      return streamChat(upstream, model, names, secrets);
+      return streamChat(upstream, model, names, secrets, payload, env, request.signal);
     }
     try {
-      const body = JSON.parse(await readLimited(upstream.body, MAX_BODY));
+      let body = JSON.parse(await readLimited(upstream.body, MAX_BODY));
       if (!isObject(body)) throw new Error('expected object');
       if (path === '/v1/models') return json(body);
       if (body.error || body.status === 'failed') {
         return json({ error: redact(body.error || { message: 'upstream response failed' }, secrets) }, 502);
+      }
+      for (let segment = 0; segment < MAX_CONTINUATIONS && maxTokensIncomplete(body); segment++) {
+        const nextResponse = await callUpstream('POST', '/v1/responses',
+          continuationPayload({ ...payload, stream: false }, body.id), env, secrets, request.signal);
+        if (nextResponse.status !== 200) {
+          await nextResponse.body?.cancel();
+          break;
+        }
+        const nextBody = JSON.parse(await readLimited(nextResponse.body, MAX_BODY));
+        if (!isObject(nextBody)) throw new Error('expected object');
+        body = mergeResponses(body, nextBody);
       }
       return json(responsesToChat(body, model, names));
     } catch {
