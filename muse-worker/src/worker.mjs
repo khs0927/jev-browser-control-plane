@@ -2,9 +2,6 @@ const UPSTREAM = 'https://api.meta.ai';
 const DEFAULT_MODEL = 'muse-spark-1.3';
 const COLLIDING = new Set(['read_file', 'bash', 'write_file', 'edit_file', 'write_todos',
   'web_search', 'tool_search', 'subagent_send_message', 'subagent_cancel', 'workflow']);
-const PRIORITY = ['repl', 'read_file', 'bash', 'write_file', 'edit_file', 'webfetch',
-  'websearch', 'get_time', 'memory_search', 'history_search', 'message_agent',
-  'search_tools', 'bash_interact'];
 const encoder = new TextEncoder();
 const MAX_TOKENS = 16384;
 const MAX_CONTINUATIONS = 3;
@@ -101,10 +98,7 @@ export function chatToResponses(req) {
     seen.add(fn.name);
     chosen.push(fn);
   }
-  const rank = fn => PRIORITY.includes(fn.name) ? PRIORITY.indexOf(fn.name) : PRIORITY.length;
-  chosen.sort((a, b) => rank(a) - rank(b));
-  const selected = chosen.slice(0, 5);
-  const tools = selected.map(fn => ({ type: 'function', name: register(fn.name),
+  const tools = chosen.map(fn => ({ type: 'function', name: register(fn.name),
     description: fn.description || '', parameters: fn.parameters || { type: 'object', properties: {} } }));
 
   const rawMax = req.max_tokens || req.max_completion_tokens || req.max_output_tokens;
@@ -118,7 +112,7 @@ export function chatToResponses(req) {
     let choice = req.tool_choice;
     if (isObject(choice) && choice.type === 'function') {
       const name = choice.function?.name ?? choice.name;
-      if (!selected.some(fn => fn.name === name)) throw new Error('chosen tool was not among the five retained tools');
+      if (!chosen.some(fn => fn.name === name)) throw new Error('chosen tool was not among the supplied tools');
       choice = { type: 'function', name: register(name) };
     }
     if (choice != null) payload.tool_choice = choice;
@@ -135,6 +129,14 @@ const finishOf = (response, hadTools) => {
   }
   return hadTools ? 'tool_calls' : 'stop';
 };
+const completedToolCall = item => item.type === 'function_call' &&
+  (item.status == null || item.status === 'completed'); // Legacy upstream items omit status.
+const responseError = response => response.error ||
+  (response.status === 'failed' ? { message: 'upstream response failed' } : null);
+const hasRefusal = response => (response.output || []).some(item => item.type === 'refusal' ||
+  (item.content || []).some(part => part.type === 'refusal'));
+const toolResponseComplete = response => (response.status == null || response.status === 'completed') &&
+  !responseError(response) && !hasRefusal(response);
 const maxTokensIncomplete = response => response?.status === 'incomplete' &&
   response.incomplete_details?.reason === 'max_output_tokens';
 const continuationPayload = (payload, previousId) => ({
@@ -166,7 +168,7 @@ export function responsesToChat(response, model, names = new Map()) {
       for (const part of item.content || []) {
         if (part.type === 'output_text' || part.type === 'text') text += part.text || '';
       }
-    } else if (item.type === 'function_call') {
+    } else if (toolResponseComplete(response) && completedToolCall(item)) {
       calls.push({ id: item.call_id || item.id, type: 'function',
         function: { name: restore(item.name, names), arguments: item.arguments ?? '{}' } });
     }
@@ -241,7 +243,8 @@ async function* chatEvents(reader, model, names, secrets, nextResponse) {
   const streamError = detail => `data: ${JSON.stringify({ error: redact(detail, secrets) })}\n\ndata: [DONE]\n\n`;
   try {
     for (let segment = 0; ; segment++) {
-      let terminal = null;
+      let terminal = null, refused = false;
+      const pendingTools = [];
       for await (const data of readSSE(reader)) {
         const event = JSON.parse(data);
         if (!isObject(event)) throw new Error('invalid upstream event');
@@ -252,15 +255,18 @@ async function* chatEvents(reader, model, names, secrets, nextResponse) {
         } else if (event.type === 'response.output_text.delta' && event.delta) {
           if (!started) { started = true; yield chunk({ role: 'assistant' }); }
           yield chunk({ content: event.delta });
-        } else if (event.type === 'response.output_item.done' && event.item?.type === 'function_call') {
-          if (!started) { started = true; yield chunk({ role: 'assistant' }); }
-          hadTools = true;
-          const item = event.item;
-          yield chunk({ tool_calls: [{ index: toolIndex++, id: item.call_id || item.id, type: 'function',
-            function: { name: restore(item.name, names), arguments: item.arguments ?? '{}' } }] });
+        } else if (event.type === 'response.output_item.done' && event.item) {
+          if (event.item.type === 'function_call') pendingTools.push(event.item);
+          refused ||= hasRefusal({ output: [event.item] });
+        } else if (event.type === 'response.refusal.delta' || event.type === 'response.refusal.done') {
+          refused = true;
         } else if (event.type === 'response.completed' || event.type === 'response.incomplete') {
-          terminal = event.response || {};
+          terminal = { ...event.response, status: event.type === 'response.incomplete' ? 'incomplete' :
+            event.response?.status || 'completed' };
+          const failure = responseError(terminal);
+          if (failure) { yield streamError(failure); return; }
           usage = addUsage(usage, usageOf(terminal.usage));
+          break;
         } else if (event.type === 'response.failed' || event.type === 'error') {
           yield streamError(event.response?.error || event.error || { message: 'upstream stream failed' });
           return;
@@ -270,12 +276,23 @@ async function* chatEvents(reader, model, names, secrets, nextResponse) {
         yield streamError({ message: 'upstream stream ended before completion' });
         return;
       }
-      if (maxTokensIncomplete(terminal) && segment < MAX_CONTINUATIONS && terminal.id) {
-        const response = await nextResponse(terminal.id);
-        if (response) {
-          reader = response.body.getReader();
-          continue;
+      const terminalTools = (terminal.output || []).filter(item => item.type === 'function_call');
+      const tools = pendingTools.length ? pendingTools : terminalTools;
+      refused ||= hasRefusal(terminal);
+      if (tools.length && !refused && toolResponseComplete(terminal)) {
+        const completed = tools.filter(completedToolCall);
+        if (completed.length) {
+          if (!started) { started = true; yield chunk({ role: 'assistant' }); }
+          hadTools = true;
+          yield chunk({ tool_calls: completed.map(item => ({ index: toolIndex++, id: item.call_id || item.id,
+            type: 'function', function: { name: restore(item.name, names), arguments: item.arguments ?? '{}' } })) });
         }
+      }
+      if (!tools.length && !refused && maxTokensIncomplete(terminal) && segment < MAX_CONTINUATIONS &&
+          typeof terminal.id === 'string' && terminal.id) {
+        const response = await nextResponse(terminal.id);
+        reader = response.body.getReader();
+        continue;
       }
       if (!started) { started = true; yield chunk({ role: 'assistant' }); }
       yield chunk({}, finishOf(terminal, hadTools), usage);
@@ -295,7 +312,7 @@ function streamChat(upstream, model, names, secrets, payload, env, signal) {
     if (response.status !== 200 || !response.body ||
         !/^text\/event-stream(?:\s*;|\s*$)/i.test(response.headers.get('content-type') || '')) {
       await response.body?.cancel();
-      return null;
+      throw new Error('invalid upstream continuation stream');
     }
     return response;
   };
@@ -440,18 +457,18 @@ export default {
       let body = JSON.parse(await readLimited(upstream.body, MAX_BODY));
       if (!isObject(body)) throw new Error('expected object');
       if (path === '/v1/models') return json(body);
-      if (body.error || body.status === 'failed') {
-        return json({ error: redact(body.error || { message: 'upstream response failed' }, secrets) }, 502);
-      }
-      for (let segment = 0; segment < MAX_CONTINUATIONS && maxTokensIncomplete(body); segment++) {
+      let cursor = body.id;
+      for (let segment = 0; ; segment++) {
+        const failure = responseError(body);
+        if (failure) return json({ error: redact(failure, secrets) }, 502);
+        if (segment === MAX_CONTINUATIONS || !maxTokensIncomplete(body) || typeof cursor !== 'string' || !cursor ||
+            hasRefusal(body) || (body.output || []).some(item => item.type === 'function_call')) break;
         const nextResponse = await callUpstream('POST', '/v1/responses',
-          continuationPayload({ ...payload, stream: false }, body.id), env, secrets, request.signal);
-        if (nextResponse.status !== 200) {
-          await nextResponse.body?.cancel();
-          break;
-        }
+          continuationPayload({ ...payload, stream: false }, cursor), env, secrets, request.signal);
+        if (nextResponse.status !== 200) return upstreamError(nextResponse, secrets);
         const nextBody = JSON.parse(await readLimited(nextResponse.body, MAX_BODY));
         if (!isObject(nextBody)) throw new Error('expected object');
+        cursor = nextBody.id;
         body = mergeResponses(body, nextBody);
       }
       return json(responsesToChat(body, model, names));

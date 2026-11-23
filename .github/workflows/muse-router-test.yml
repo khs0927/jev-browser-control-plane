@@ -1,0 +1,23 @@
+name: muse-router-test
+
+on:
+  push:
+    paths: ['muse-worker/**', '.github/workflows/muse-router-test.yml']
+  pull_request:
+    paths: ['muse-worker/**', '.github/workflows/muse-router-test.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Worker regressions (no credentials or network)
+        run: node --check muse-worker/src/worker.mjs && node --test muse-worker/test/worker.test.mjs
+      - name: Oracle regressions (Python standard library only)
+        run: python3 -m unittest discover -s muse-worker/oracle -p 'test_*.py' -v
