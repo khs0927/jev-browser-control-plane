@@ -35,6 +35,23 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CALLER_BEARER_SECRET: ${{ secrets.CALLER_BEARER_SECRET }}
           MUSE_API_KEY: ${{ secrets.MUSE_API_KEY }}
+          MUSE_REFRESH_TOKEN: ${{ secrets.MUSE_REFRESH_TOKEN }}
         run: |
           echo "$CALLER_BEARER_SECRET" | npx --yes wrangler@4 secret put CALLER_BEARER_SECRET
-          echo "$MUSE_API_KEY" | npx --yes wrangler@4 secret put MUSE_API_KEY
+          if [ -n "$MUSE_REFRESH_TOKEN" ]; then
+            echo "$MUSE_REFRESH_TOKEN" | npx --yes wrangler@4 secret put MUSE_REFRESH_TOKEN
+            fresh="$(curl -fsS -X POST 'https://api.meta.ai/muse-code/key' \
+              -H "Authorization: Bearer $MUSE_REFRESH_TOKEN" -H 'Content-Type: application/json' \
+              -H 'x-api-version: 1.0.0' -d '{}' \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin).get("api_key",""))' || true)"
+            if [ -n "$fresh" ]; then
+              MUSE_API_KEY="$fresh"
+              echo "::add-mask::$MUSE_API_KEY"
+              echo 'minted a fresh upstream key from the refresh token'
+            else
+              echo 'key mint failed; keeping the stored MUSE_API_KEY'
+            fi
+          fi
+          if [ -n "$MUSE_API_KEY" ]; then
+            echo "$MUSE_API_KEY" | npx --yes wrangler@4 secret put MUSE_API_KEY
+          fi
