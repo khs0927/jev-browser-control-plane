@@ -1,6 +1,7 @@
 import {createInput,taskInput,artifactInput,resultInput,digest,bindRun,TASK_TYPES} from './policy.js';
 import type {Env,Task} from './types.js';
 import {getGitHubToken} from './github-auth.js';
+import {scanOracleText} from './oracle-pii.js';
 export class Service {
  constructor(readonly env:Env,readonly owner:string,readonly request:typeof fetch=((input:any,init?:any)=>fetch(input,init)) as typeof fetch){if(owner!==env.OWNER_ID)throw Error('forbidden');}
  async gh(path:string,method='GET',body?:unknown):Promise<any>{
@@ -44,7 +45,14 @@ export class Service {
  }
  async system_status(){let github='unavailable';try{const repo=await this.gh('');github=repo.visibility==='public'?'ok':'private_repository';}catch{}return {gateway:'ok',version:'0.2.0',authentication:'ok',github_connection:github,supported_tasks:[...TASK_TYPES],browser_tools:['browser_read','browser_act','browser_profiles'],browser_ready:!!(this.env.BROWSER&&this.env.BROWSER_PROFILE_KEY),powercad_free_dxf_enabled:this.env.POWER_CAD_FREE_DXF_ENABLED==='true',powercad_native_dwg_available:false};}
  async create_task(raw:unknown){
-  const input=createInput.parse(raw);if(input.ref!==this.env.REVIEWED_REF || !/^[a-f0-9]{40}$/.test(this.env.REVIEWED_SHA))throw Error('unreviewed_ref');
+  const input=createInput.parse(raw);
+  // Check user-controlled dispatch parameters before recording or forwarding them.
+  // Do NOT scan idempotency keys or reviewed commit identifiers: those are not credentials.
+  if(this.env.ORCH_SECURITY_ENABLED==='true' && Object.keys(input.parameters??{}).length){
+   const guard=await scanOracleText(this.env,JSON.stringify(input.parameters),this.request);
+   if(!guard.allowed)throw Error('oracle_pii_blocked');
+  }
+  if(input.ref!==this.env.REVIEWED_REF || !/^[a-f0-9]{40}$/.test(this.env.REVIEWED_SHA))throw Error('unreviewed_ref');
   const hash=await digest(JSON.stringify({type:input.task_type,ref:input.ref,sha:this.env.REVIEWED_SHA,parameters:input.parameters??{}}));const id=crypto.randomUUID();
   await this.env.DB.prepare('INSERT INTO tasks(task_id,owner_id,request_key,digest,task_type,ref,sha,dispatch_state,created_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(owner_id,request_key) DO NOTHING').bind(id,this.owner,input.idempotency_key,hash,input.task_type,input.ref,this.env.REVIEWED_SHA,'reserved',Date.now()).run();
   const task=await this.env.DB.prepare('SELECT * FROM tasks WHERE owner_id=? AND request_key=?').bind(this.owner,input.idempotency_key).first<Task>();if(!task || task.digest!==hash)throw Error('idempotency_conflict');
