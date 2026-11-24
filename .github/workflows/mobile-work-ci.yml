@@ -30,7 +30,8 @@ jobs:
         run: python3 -m unittest discover -s mobile-work-gateway/scripts -p 'test_*.py' -v
   browser-egress-smoke:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    # Playwright 1.55.0 does not support the ubuntu-26.04 runner image.
+    runs-on: ubuntu-24.04
     timeout-minutes: 12
     permissions:
       contents: read
