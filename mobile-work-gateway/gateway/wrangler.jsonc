@@ -5,6 +5,10 @@
   "compatibility_flags": [
     "nodejs_compat"
   ],
+  // Secrets (set via dashboard / Doppler, never in repo): GITHUB_CLIENT_ID,
+  // GITHUB_CLIENT_SECRET, PUBLIC_URL, REVIEWED_SHA, OAUTH_KV/DB bindings,
+  // BROWSER_PROFILE_KEY, and CONSENT_SECRET (32+ chars; enables consent
+  // remembering so repeat ChatGPT authorizations skip the Allow page).
   "vars": {
     "POWER_CAD_FREE_DXF_ENABLED": "true",
     "GRAPHIFY_SNAPSHOT_ENABLED": "true",
