@@ -24,7 +24,7 @@ function mockEnv():Env {
 test('OAuth scoped MCP integration exposes exactly three REA tools when service binding enabled',async()=>{
  const env=mockEnv();
  const init=await post(env,1,'initialize',{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'integration-fixture',version:'1'}});
- assert.equal(init.result.serverInfo.name,'Mobile Work Gateway');
+ assert.equal(init.result.serverInfo.name,'Aside Browser');
  const list=await post(env,2,'tools/list');
  const names=list.result.tools.map((x:any)=>x.name);
  assert.equal(names.filter((x:string)=>x.startsWith('rea_')).length,3);
