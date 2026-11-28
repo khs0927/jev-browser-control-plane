@@ -1,8 +1,8 @@
 {
   "source_repository": "khs0927/jev-browser-control-plane",
   "source_ref": "refs/heads/main",
-  "source_sha": "0157f1e858252b22f1c1b60a3b0a4364505b2ed1",
-  "graph_sha256": "a16f88ce3c4a5f033a35a7b2a04ed1d31cc461261fd0cd89ddbb906e0314f4dd",
+  "source_sha": "6c23fb8f7477137662635ce932a4c614f8b387df",
+  "graph_sha256": "54e17181696bd64a175df35e6b7da063ab1d8617f3f21504d48d8f87cc05e632",
   "nodes": 224,
   "edges": 471,
   "graphify_version": "0.9.94",
