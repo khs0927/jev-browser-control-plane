@@ -40,3 +40,26 @@ test('Graphify owner MCP tools are feature gated; schemas remain connector compa
  const shown=await names('true');
  for(const n of ['graphify_snapshot_status','graphify_find_nodes','graphify_shortest_path'])assert.equal(shown.filter(x=>x===n).length,1);
 });
+
+test('Graphify snapshot uses the authenticated contents API when GitHub credentials exist, raw URL otherwise',async()=>{
+ const {fetchVerifiedGraph,resetGraphifySnapshotCache}=await import('../src/graphify-snapshot.js');
+ const {createHash}=await import('node:crypto');
+ const graphText=JSON.stringify(graph);
+ const manifest={source_sha:'c'.repeat(40),graph_sha256:createHash('sha256').update(graphText).digest('hex'),nodes:graph.nodes.length,edges:graph.links!.length,graphify_version:'1',code_only:true,backend:'none'};
+ const calls:{url:string;auth:string|null;accept:string|null}[]=[];
+ const fetcher=async(url:string,init?:RequestInit)=>{const h=new Headers(init?.headers);calls.push({url,auth:h.get('authorization'),accept:h.get('accept')});
+  return new Response(url.includes('manifest.json')?JSON.stringify(manifest):graphText);};
+ resetGraphifySnapshotCache();
+ const authed=await fetchVerifiedGraph(fetcher,{GITHUB_TOKEN:'tkn'});
+ assert.equal(authed.manifest.source_sha,manifest.source_sha);
+ assert.deepEqual(calls.map(c=>c.url).sort(),[
+  'https://api.github.com/repos/khs0927/jev-browser-control-plane/contents/graphify-out/graph.json?ref=graphify-snapshots',
+  'https://api.github.com/repos/khs0927/jev-browser-control-plane/contents/graphify-out/manifest.json?ref=graphify-snapshots']);
+ assert.ok(calls.every(c=>c.auth==='Bearer tkn'&&c.accept==='application/vnd.github.raw'));
+ calls.length=0;resetGraphifySnapshotCache();
+ await fetchVerifiedGraph(fetcher);
+ assert.ok(calls.length===2&&calls.every(c=>c.url.startsWith('https://raw.githubusercontent.com/khs0927/jev-browser-control-plane/graphify-snapshots/graphify-out/')&&c.auth===null));
+ resetGraphifySnapshotCache();
+ await assert.rejects(()=>fetchVerifiedGraph(async()=>new Response('no',{status:404}),{GITHUB_TOKEN:'tkn'}),/graphify_snapshot_unavailable/);
+ resetGraphifySnapshotCache();
+});

@@ -51,3 +51,25 @@ test('inspect_repository is read-only, fixed to reviewed repo and reports SHA dr
  assert.equal(drift.dispatch_ready,false);
  assert.equal(drift.head_matches_reviewed_sha,false);
 });
+
+test('private repository dispatches only for the configured repo through the App installation',async()=>{
+ const {generateKeyPairSync}=await import('node:crypto');const {resetGitHubAuthCache}=await import('../src/github-auth.js');
+ const pem=generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'}) as string;
+ const privateRepo={id:2,visibility:'private',private:true,full_name:'owner/repo',owner:{login:'owner'}};
+ const make=(repo:any,appAuth:boolean)=>{const f=fixture();if(appAuth){delete (f.env as any).GITHUB_TOKEN;Object.assign(f.env,{GITHUB_APP_ID:'1',GITHUB_APP_INSTALLATION_ID:'3',GITHUB_APP_PRIVATE_KEY:pem});}
+  const service=new Service(f.env,'1',async(url:any,opts:any)=>{const path=new URL(String(url)).pathname;
+   if(path.endsWith('/access_tokens'))return Response.json({token:'installation-token',expires_at:new Date(Date.now()+3600000).toISOString()});
+   if(path==='/repos/owner/repo')return Response.json(repo);return f.request(url,opts);});
+  return {f,service};};
+ resetGitHubAuthCache();
+ const ok=make(privateRepo,true);
+ assert.equal((await ok.service.create_task(input)).status,'queued');assert.equal(ok.f.dispatches(),1);
+ assert.equal((await ok.service.system_status()).github_connection,'ok');
+ assert.equal((await ok.service.inspect_repository()).dispatch_ready,true);
+ for(const [repo,appAuth] of [[privateRepo,false],[{...privateRepo,full_name:'owner/other'},true],[{...privateRepo,owner:{login:'someone'}},true],[{...privateRepo,id:5},true],[{...privateRepo,visibility:'internal',private:true},true],[{...privateRepo,private:false},true]] as const){
+  resetGitHubAuthCache();const bad=make(repo,appAuth);
+  await assert.rejects(()=>bad.service.create_task(input),/repository_not_allowed/);assert.equal(bad.f.dispatches(),0);
+  assert.equal((await bad.service.inspect_repository().catch(()=>({dispatch_ready:false}))).dispatch_ready,false);
+ }
+ resetGitHubAuthCache();
+});

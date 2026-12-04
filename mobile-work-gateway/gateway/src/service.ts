@@ -1,6 +1,19 @@
 import {createInput,taskInput,artifactInput,resultInput,digest,bindRun,TASK_TYPES} from './policy.js';
 import type {Env,Task} from './types.js';
 import {getGitHubToken} from './github-auth.js';
+// Dispatch is only allowed against the one configured repository (REPOSITORY + REPOSITORY_ID).
+// A public repository keeps the original check. A private repository is accepted only when it
+// is that same repository (id, full name and owner all match the configuration) and the
+// lookup was made with the GitHub App installation token (no legacy GITHUB_TOKEN), so the
+// repository is reachable by that installation. Anything else (internal, other repos) is refused.
+export function usesAppInstallation(env:Pick<Env,'GITHUB_TOKEN'|'GITHUB_APP_ID'|'GITHUB_APP_INSTALLATION_ID'|'GITHUB_APP_PRIVATE_KEY'>){return !env.GITHUB_TOKEN&&!!(env.GITHUB_APP_ID&&env.GITHUB_APP_INSTALLATION_ID&&env.GITHUB_APP_PRIVATE_KEY);}
+export function repositoryDispatchAllowed(repo:any,env:Env){
+ if(!repo||String(repo.id)!==env.REPOSITORY_ID)return false;
+ if(repo.visibility==='public')return true;
+ if(repo.visibility!=='private'||repo.private!==true||!usesAppInstallation(env))return false;
+ const configured=env.REPOSITORY.toLowerCase(),owner=configured.split('/')[0];
+ return typeof repo.full_name==='string'&&repo.full_name.toLowerCase()===configured&&String(repo.owner?.login??'').toLowerCase()===owner;
+}
 export class Service {
  constructor(readonly env:Env,readonly owner:string,readonly request:typeof fetch=((input:any,init?:any)=>fetch(input,init)) as typeof fetch){if(owner!==env.OWNER_ID)throw Error('forbidden');}
  async gh(path:string,method='GET',body?:unknown):Promise<any>{
@@ -35,14 +48,14 @@ export class Service {
    reviewed_sha:this.env.REVIEWED_SHA,
    current_head_sha:currentSha,
    head_matches_reviewed_sha:match,
-   dispatch_ready:repo.visibility==='public'&&match,
+   dispatch_ready:repositoryDispatchAllowed(repo,this.env)&&match,
    recent_runs:(Array.isArray(runs.workflow_runs)?runs.workflow_runs:[]).slice(0,5).map((run:any)=>({
     run_id:String(run.id),status:run.status,conclusion:run.conclusion??null,
     run_url:run.html_url??null,created_at:run.created_at??null
    }))
   };
  }
- async system_status(){let github='unavailable';try{const repo=await this.gh('');github=repo.visibility==='public'?'ok':'private_repository';}catch{}return {gateway:'ok',version:'0.3.0',authentication:'ok',github_connection:github,supported_tasks:[...TASK_TYPES],browser_tools:['browser_read','browser_act','browser_profiles'],browser_ready:!!(this.env.BROWSER&&this.env.BROWSER_PROFILE_KEY),powercad_free_dxf_enabled:this.env.POWER_CAD_FREE_DXF_ENABLED==='true',powercad_native_dwg_available:false};}
+ async system_status(){let github='unavailable';try{const repo=await this.gh('');github=repo.visibility==='public'||repositoryDispatchAllowed(repo,this.env)?'ok':'private_repository';}catch{}return {gateway:'ok',version:'0.3.0',authentication:'ok',github_connection:github,supported_tasks:[...TASK_TYPES],browser_tools:['browser_read','browser_act','browser_profiles'],browser_ready:!!(this.env.BROWSER&&this.env.BROWSER_PROFILE_KEY),powercad_free_dxf_enabled:this.env.POWER_CAD_FREE_DXF_ENABLED==='true',powercad_native_dwg_available:false};}
  async create_task(raw:unknown){
   const input=createInput.parse(raw);if(input.ref!==this.env.REVIEWED_REF || !/^[a-f0-9]{40}$/.test(this.env.REVIEWED_SHA))throw Error('unreviewed_ref');
   const hash=await digest(JSON.stringify({type:input.task_type,ref:input.ref,sha:this.env.REVIEWED_SHA,parameters:input.parameters??{}}));const id=crypto.randomUUID();
@@ -51,7 +64,7 @@ export class Service {
   if(task.task_id!==id)return this.get_task({task_id:task.task_id});
   try{
    const head=await this.gh(`commits/${encodeURIComponent(input.ref)}`);if(head.sha!==task.sha)throw Error('ref_changed');
-   const repo=await this.gh('');if(String(repo.id)!==this.env.REPOSITORY_ID || repo.visibility!=='public')throw Error('public_repository_required');
+   const repo=await this.gh('');if(!repositoryDispatchAllowed(repo,this.env))throw Error('repository_not_allowed');
   }catch(error){await this.env.DB.prepare('UPDATE tasks SET dispatch_state=? WHERE task_id=?').bind('rejected',id).run();throw error;}
   await this.env.DB.prepare('UPDATE tasks SET dispatch_state=? WHERE task_id=?').bind('dispatch_unknown',id).run();
   try{

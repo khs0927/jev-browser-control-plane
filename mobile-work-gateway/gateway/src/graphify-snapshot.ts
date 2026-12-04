@@ -1,11 +1,18 @@
 // Read-only adapter for a Graphify-generated, public-code-only snapshot.
 // The owner OAuth boundary is implemented by worker.ts before this module is called.
 // This is not Graphify's Python MCP server; no Python is executed in Cloudflare.
+import {getGitHubToken,hasGitHubExecution,type AppAuthEnv} from './github-auth.js';
 export type GraphNode = {id:string;label?:string;source_file?:string;source_location?:string;community?:number;[key:string]:unknown};
 export type GraphEdge = {source:string;target:string;relation?:string;confidence?:string;[key:string]:unknown};
 export type GraphDocument = {nodes:GraphNode[];links?:GraphEdge[];edges?:GraphEdge[];graph?:{schema_version?:number;graphify_version?:string}};
 export type Manifest = {source_sha:string;graph_sha256:string;nodes:number;edges:number;graphify_version:string;code_only:boolean;backend:string};
+// Anonymous raw URL: only works while the repository is public (kept for that case and for
+// deployments without GitHub App credentials).
 const ORIGIN='https://raw.githubusercontent.com/khs0927/jev-browser-control-plane/graphify-snapshots/graphify-out/';
+// Authenticated contents API: works for a private repository with the GitHub App installation
+// token the Worker already uses (installation needs Contents: read).
+const API_ORIGIN='https://api.github.com/repos/khs0927/jev-browser-control-plane/contents/graphify-out/';
+const API_REF='?ref=graphify-snapshots';
 let memo:{graph:GraphDocument;manifest:Manifest;until:number}|null=null;
 export class GraphifySnapshotError extends Error {}
 function edges(g:GraphDocument):GraphEdge[]{return g.links??g.edges??[];}
@@ -17,8 +24,8 @@ function validGraph(g:unknown):g is GraphDocument{
   x.nodes.every(n=>typeof n.id==='string'&&n.id.length<=300)&&
   l.every(e=>typeof e.source==='string'&&typeof e.target==='string');
 }
-async function checkedGet(url:string,f:(input:string,init?:RequestInit)=>Promise<Response>){
- const resp=await f(url,{method:'GET',signal:AbortSignal.timeout(12000)});
+async function checkedGet(url:string,f:(input:string,init?:RequestInit)=>Promise<Response>,headers?:Record<string,string>){
+ const resp=await f(url,{method:'GET',headers,signal:AbortSignal.timeout(12000),redirect:headers?'manual':undefined});
  if(!resp.ok)throw new GraphifySnapshotError('graphify_snapshot_unavailable');
  const length=Number(resp.headers.get('content-length')??0);
  if(length>2000000)throw new GraphifySnapshotError('graphify_snapshot_too_large');
@@ -26,10 +33,17 @@ async function checkedGet(url:string,f:(input:string,init?:RequestInit)=>Promise
  if(b.byteLength>2000000)throw new GraphifySnapshotError('graphify_snapshot_too_large');
  return b;
 }
-export async function fetchVerifiedGraph(fetcher:(input:string,init?:RequestInit)=>Promise<Response>=fetch){
+export function resetGraphifySnapshotCache(){memo=null;}
+export async function fetchVerifiedGraph(fetcher:(input:string,init?:RequestInit)=>Promise<Response>=fetch,auth:AppAuthEnv={}){
  if(memo&&memo.until>Date.now())return memo;
  try{
-  const [raw,manifestBytes]=await Promise.all([checkedGet(ORIGIN+'graph.json',fetcher),checkedGet(ORIGIN+'manifest.json',fetcher)]);
+  let get=(name:string)=>checkedGet(ORIGIN+name,fetcher);
+  if(hasGitHubExecution(auth)){
+   const token=await getGitHubToken(auth,fetcher as typeof fetch);
+   const headers={Authorization:`Bearer ${token}`,Accept:'application/vnd.github.raw','User-Agent':'MobileWorkGateway','X-GitHub-Api-Version':'2022-11-28'};
+   get=(name:string)=>checkedGet(API_ORIGIN+name+API_REF,fetcher,headers);
+  }
+  const [raw,manifestBytes]=await Promise.all([get('graph.json'),get('manifest.json')]);
   const hashArray=new Uint8Array(await crypto.subtle.digest('SHA-256',raw));
   const hash=Array.from(hashArray).map(x=>x.toString(16).padStart(2,'0')).join('');
   const manifest=JSON.parse(new TextDecoder().decode(manifestBytes)) as Manifest;
