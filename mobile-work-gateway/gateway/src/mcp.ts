@@ -86,17 +86,17 @@ export async function mcp(request:Request,env:Env,owner:string){
   server.registerTool('graphify_snapshot_status',{
    description:'Read the provenance, SHA-256 and graph counts of the owner-verified Graphify public gateway code snapshot. This is a lightweight read-only adapter, not Graphify Python MCP.',
    inputSchema:{},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
-  },async()=>{try{const {manifest,graph}=await fetchVerifiedGraph();return send({status:'verified',adapter:'graphify_codegraph_snapshot',source_sha:manifest.source_sha,sha256:manifest.graph_sha256,graphify_version:manifest.graphify_version,nodes:graph.nodes.length,edges:(graph.links??graph.edges??[]).length});}catch(e){return fail(e);}});
+  },async()=>{try{const {manifest,graph}=await fetchVerifiedGraph(undefined,env);return send({status:'verified',adapter:'graphify_codegraph_snapshot',source_sha:manifest.source_sha,sha256:manifest.graph_sha256,graphify_version:manifest.graphify_version,nodes:graph.nodes.length,edges:(graph.links??graph.edges??[]).length});}catch(e){return fail(e);}});
   server.registerTool('graphify_find_nodes',{
    description:'Search the verified Graphify public gateway code graph for a code symbol, module, or file. Read-only; enter at least 2 characters. Does not read private repositories.',
    inputSchema:{term:z.string().trim().min(2).max(100),limit:z.number().int().min(1).max(20).optional()},
    annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
-  },async(args:{term:string;limit?:number})=>{try{const {graph,manifest}=await fetchVerifiedGraph();return send({...graphifySearch(graph,args.term,args.limit??10),source_sha:manifest.source_sha});}catch(e){return fail(e);}});
+  },async(args:{term:string;limit?:number})=>{try{const {graph,manifest}=await fetchVerifiedGraph(undefined,env);return send({...graphifySearch(graph,args.term,args.limit??10),source_sha:manifest.source_sha});}catch(e){return fail(e);}});
   server.registerTool('graphify_shortest_path',{
    description:'Find a bounded shortest relationship path between two unique Graphify code nodes. Prefer exact node IDs returned by graphify_find_nodes. Public gateway code graph only.',
    inputSchema:{start:z.string().trim().min(1).max(200),end:z.string().trim().min(1).max(200),max_hops:z.number().int().min(1).max(8).optional()},
    annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
-  },async(args:{start:string;end:string;max_hops?:number})=>{try{const {graph,manifest}=await fetchVerifiedGraph();return send({...graphifyPath(graph,args.start,args.end,args.max_hops??6),source_sha:manifest.source_sha});}catch(e){return fail(e);}});
+  },async(args:{start:string;end:string;max_hops?:number})=>{try{const {graph,manifest}=await fetchVerifiedGraph(undefined,env);return send({...graphifyPath(graph,args.start,args.end,args.max_hops??6),source_sha:manifest.source_sha});}catch(e){return fail(e);}});
  }
  const transport=new WebStandardStreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});await server.connect(transport);
  return transport.handleRequest(request);
