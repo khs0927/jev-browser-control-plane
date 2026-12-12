@@ -47,10 +47,15 @@ class BrowserPolicyTests(TestCase):
             "https://localhost./",
             "https://private.internal/",
             "https://service.local/",
+            "https://intranet/",
             "https://example.com:443@localhost/",
         ):
             with self.subTest(url=url):
                 self.assertFalse(module.safe_browser_url(url, "example.com"))
+
+    def test_single_label_host_denied_even_with_matching_expected_host(self):
+        with patch.object(module.socket, "getaddrinfo", return_value=PUBLIC_DNS):
+            self.assertFalse(module.safe_browser_url("https://metadata/", "metadata"))
 
     def test_dns_lookup_failure_closed(self):
         with patch.object(module.socket, "getaddrinfo", side_effect=OSError("failed")):
