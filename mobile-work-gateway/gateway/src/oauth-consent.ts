@@ -4,6 +4,21 @@ export interface RememberConsent {secret:string;subject:string;maxAgeSeconds:num
 const REMEMBER_SUBJECT='owner';
 const REMEMBER_MAX_AGE_SECONDS=30*24*60*60;
 const KNOWN_CODES=['invalid_request','invalid_target','unauthorized_client','access_denied','unsupported_response_type','invalid_scope','server_error','temporarily_unavailable'];
+
+export const CONSENT_SECURITY_HEADERS:Record<string,string>={
+ 'Content-Type':'text/html; charset=utf-8',
+ 'X-Frame-Options':'DENY',
+ 'Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'; form-action 'self'",
+ 'X-Content-Type-Options':'nosniff',
+ 'Referrer-Policy':'no-referrer',
+ 'Cache-Control':'no-store',
+};
+
+export function applyConsentSecurityHeaders(headers:Headers):Headers{
+ for(const [k,v] of Object.entries(CONSENT_SECURITY_HEADERS))headers.set(k,v);
+ return headers;
+}
+
 // A remembered approval lets repeat authorizations skip the consent page entirely
 // (the GitHub owner hop still runs, but it completes with redirects, no clicks).
 // Without CONSENT_SECRET (32+ chars, Worker secret) every authorization shows the page.
