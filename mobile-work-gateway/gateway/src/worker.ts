@@ -1,5 +1,5 @@
 import OAuthProvider,{authorizationErrorRedirect} from '@cloudflare/workers-oauth-provider';
-import {rememberConsent,authFailure} from './oauth-consent.js';
+import {rememberConsent,authFailure,applyConsentSecurityHeaders} from './oauth-consent.js';
 import {mcp} from './mcp.js';
 import {callback} from './callback.js';
 import type {Env} from './types.js';
@@ -20,7 +20,7 @@ const authHandler={async fetch(req:Request,env:Env){
    const uri=new URL(original.redirectUri);const platformRedirect=uri.origin==='https://chatgpt.com'&&uri.pathname==='/connector_platform_oauth_redirect';const callbackRedirect=uri.origin==='https://chatgpt.com'&&uri.pathname.startsWith('/connector/oauth/');const geminiRedirect=uri.origin==='https://oauth-redirect.googleusercontent.com'&&uri.pathname.startsWith('/r/');if(!platformRedirect&&!callbackRedirect&&!geminiRedirect)return new Response('Unsupported callback',{status:400});
    if(remember&&await oauth.isConsentRemembered(req,original,{secret:remember.secret,subject:remember.subject}))return await startUpstream(original);
    const description=await oauth.describeConsent(original),consent=await oauth.beginConsent(original);
-   consent.headers.set('Content-Type','text/html; charset=utf-8');
+   applyConsentSecurityHeaders(consent.headers);
    return new Response(`<h1>Aside Browser</h1><p>Allow ${escape(description.clientName??'ChatGPT')} to run the reviewed environment check and read its results${env.POWER_CAD_FREE_DXF_ENABLED==='true'?' and generate bounded new Power-CAD 2D DXF drawings':''}?</p><p>Callback: ${escape(uri.hostname)}</p><p>Scope: mcp:tools</p><form method="post"><input type="hidden" name="handle" value="${escape(consent.handle)}"><button name="decision" value="allow">Allow</button><button name="decision" value="deny">Deny</button></form>`,{headers:consent.headers});
   }catch(error){return authFailure(error,'/authorize');}
  }
@@ -47,7 +47,7 @@ const authHandler={async fetch(req:Request,env:Env){
 }};
 export default {async fetch(req:Request,env:Env,ctx:ExecutionContext){
  const url=new URL(req.url);
- if(url.pathname==='/health')return Response.json({status:'running',version:'0.3.0',browser_ready:!!(env.BROWSER&&env.BROWSER_PROFILE_KEY),mcp_ready:!!(env.DB&&env.OAUTH_KV&&env.GITHUB_CLIENT_ID&&env.GITHUB_CLIENT_SECRET&&hasGitHubExecution(env)&&env.PUBLIC_URL)});
+ if(url.pathname==='/health')return Response.json({status:'running',version:'0.3.0',browser_ready:!!(env.BROWSER&&env.BROWSER_PROFILE_KEY),mcp_ready:!!(env.DB&&env.OAUTH_KV&&env.GITHUB_CLIENT_ID&&env.GITHUB_CLIENT_SECRET&&hasGitHubExecution(env)&&env.PUBLIC_URL)},{headers:{'Cache-Control':'no-store'}});
  if(!env.PUBLIC_URL || url.origin!==env.PUBLIC_URL)return new Response('Configuration required',{status:503});
  try{
   if(url.pathname==='/internal/results')return req.method==='POST'?await callback(req,env):new Response('Method not allowed',{status:405});

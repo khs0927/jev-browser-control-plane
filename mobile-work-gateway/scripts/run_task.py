@@ -62,6 +62,7 @@ def safe_browser_url(url, expected_host):
         host = (parts.hostname or "").lower().rstrip(".")
         if (
             parts.scheme != "https" or not host or
+            "." not in host or
             parts.username or parts.password or
             parts.port not in (None, 443) or
             host != expected_host or
@@ -85,6 +86,7 @@ def browser_check():
     host = (parsed.hostname or "").lower().rstrip(".")
     if not safe_browser_url(url, host):
         return base("browser_check", False, "Rejected non-public target URL.", [{"code": "invalid_target_url"}]), "Rejected URL\n"
+    OUT.mkdir(parents=True, exist_ok=True)
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         browser = p.chromium.launch()

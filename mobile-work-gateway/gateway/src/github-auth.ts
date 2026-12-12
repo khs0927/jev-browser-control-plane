@@ -9,6 +9,7 @@ export interface AppAuthEnv {
   GITHUB_APP_PRIVATE_KEY?: string;
 }
 
+let cachedKey = '';
 let cachedToken = '';
 let cachedExpiresAt = 0;
 
@@ -78,7 +79,8 @@ export async function getGitHubToken(env: AppAuthEnv, request: typeof fetch = fe
   const installationId = env.GITHUB_APP_INSTALLATION_ID;
   const privateKey = env.GITHUB_APP_PRIVATE_KEY;
   if (!appId || !installationId || !privateKey) throw Error('github_auth_failed');
-  if (cachedToken && Date.now() < cachedExpiresAt) return cachedToken;
+  const cacheScope = `${appId}:${installationId}`;
+  if (cachedToken && cachedKey === cacheScope && Date.now() < cachedExpiresAt) return cachedToken;
   let jwt = '';
   try {
     jwt = await createAppJwt(appId, privateKey);
@@ -93,12 +95,15 @@ export async function getGitHubToken(env: AppAuthEnv, request: typeof fetch = fe
   if (!response.ok) throw Error('github_auth_failed');
   const body = (await response.json()) as { token?: string; expires_at?: string };
   if (!body.token) throw Error('github_auth_failed');
-  cachedExpiresAt = body.expires_at ? Date.parse(body.expires_at) - 60000 : Date.now() + 50 * 60 * 1000;
+  const parsedExpiry = body.expires_at ? Date.parse(body.expires_at) : NaN;
+  cachedExpiresAt = Number.isFinite(parsedExpiry) ? parsedExpiry - 60000 : Date.now() + 50 * 60 * 1000;
+  cachedKey = cacheScope;
   cachedToken = body.token;
   return cachedToken;
 }
 
 export function resetGitHubAuthCache(): void {
+  cachedKey = '';
   cachedToken = '';
   cachedExpiresAt = 0;
 }

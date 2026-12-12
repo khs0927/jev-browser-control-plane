@@ -1,6 +1,7 @@
 import { z } from 'zod';
 export const TASK_TYPES=['environment_check','gateway_tests','browser_check'] as const;
-const publicHttps=z.string().max(500).url().refine(v=>{try{const u=new URL(v);const h=u.hostname;return u.protocol==='https:'&&!u.username&&!u.password&&!/^(localhost|.*\.local|.*\.internal)$/i.test(h)&&!/^[0-9.]+$/.test(h)&&!h.includes(':')&&!h.startsWith('[');}catch{return false;}},'public_https_url_required');
+const RESERVED_HOST=/^(localhost|.*\.(local|internal|localhost|test|invalid|home\.arpa))$/i;
+const publicHttps=z.string().max(500).url().refine(v=>{try{const u=new URL(v);const h=u.hostname.toLowerCase().replace(/\.+$/,'');return u.protocol==='https:'&&!u.username&&!u.password&&(u.port===''||u.port==='443')&&h.includes('.')&&!RESERVED_HOST.test(h)&&!/^[0-9.]+$/.test(h)&&!h.includes(':')&&!h.startsWith('[');}catch{return false;}},'public_https_url_required');
 const base={ref:z.string().min(1).max(100),idempotency_key:z.string().regex(/^[A-Za-z0-9_-]{16,100}$/)};
 export const createInput = z.discriminatedUnion('task_type',[
  z.object({task_type:z.literal('environment_check'),...base,parameters:z.object({}).strict().optional()}).strict(),

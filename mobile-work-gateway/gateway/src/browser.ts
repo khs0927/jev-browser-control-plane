@@ -4,7 +4,8 @@ import type {Env} from './types.js';
 // Cloudflare Browser Run tools with encrypted, owner-scoped login profiles.
 // Cookie values never leave the Worker in tool output.
 
-const host=(h:string)=>!/^(localhost|.*\.local|.*\.internal|.*\.localhost)$/i.test(h)&&!/^[0-9.]+$/.test(h)&&!h.includes(':')&&!h.startsWith('[');
+const RESERVED_HOST=/^(localhost|.*\.(local|internal|localhost|test|invalid|home\.arpa))$/i;
+const host=(raw:string)=>{const h=raw.toLowerCase().replace(/\.+$/,'');return h.includes('.')&&!RESERVED_HOST.test(h)&&!/^[0-9.]+$/.test(h)&&!h.includes(':')&&!h.startsWith('[');};
 export const browserUrl=z.string().max(1000).url().refine(v=>{try{const u=new URL(v);return (u.protocol==='https:'||u.protocol==='http:')&&!u.username&&!u.password&&host(u.hostname);}catch{return false;}},'public_url_required');
 export const profileName=z.string().regex(/^[a-z0-9][a-z0-9_-]{0,39}$/,'invalid_profile');
 const step=z.object({
