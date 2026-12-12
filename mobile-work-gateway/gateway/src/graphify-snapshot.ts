@@ -76,13 +76,13 @@ export function graphifyPath(g:GraphDocument,start:string,end:string,maxHops:num
    const arr=adj.get(from)??[];arr.push({id:to,edge:e});adj.set(from,arr);
   }
  }
- const visited=new Map<string,{prev:string|null;edge?:GraphEdge}>([[a.id,{prev:null}]]);
+ const visited=new Map<string,{prev:string|null;depth:number;edge?:GraphEdge}>([[a.id,{prev:null,depth:0}]]);
  const queue=[a.id];let cursor=0;
  while(cursor<queue.length&&!visited.has(b.id)){
-  const id=queue[cursor++],d=(()=>{let hops=0,p=id;while(visited.get(p)?.prev){hops++;p=visited.get(p)!.prev!;}return hops;})();
+  const id=queue[cursor++],d=visited.get(id)!.depth;
   if(d>=maxHops)continue;
   for(const next of adj.get(id)??[]){
-   if(!visited.has(next.id)){visited.set(next.id,{prev:id,edge:next.edge});queue.push(next.id);}
+   if(!visited.has(next.id)){visited.set(next.id,{prev:id,depth:d+1,edge:next.edge});queue.push(next.id);}
   }
  }
  if(!visited.has(b.id))return {found:false,max_hops:maxHops,from:nodeBrief(a),to:nodeBrief(b),nodes:[],edges:[]};
