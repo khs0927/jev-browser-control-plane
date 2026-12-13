@@ -7,6 +7,7 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers
 RUN bun install --frozen-lockfile && bunx playwright install --with-deps chromium
 RUN mkdir -p /opt/probe /home/node/.gstack && chown -R node:node /opt/gstack /opt/pw-browsers /opt/probe /home/node/.gstack
 COPY --chown=node:node probe.mjs /opt/probe/probe.mjs
+RUN node --check /opt/probe/probe.mjs
 USER node
 ENV HOME=/home/node BROWSE_PUBLIC_ONLY=1 BROWSE_IDLE_TIMEOUT=300000 BROWSE_START_TIMEOUT=45000 BROWSE_STATE_FILE=/home/node/.gstack/browse.json BROWSE_PROJECT_DIR=/opt/probe
 WORKDIR /opt/gstack
