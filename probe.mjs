@@ -9,7 +9,7 @@ const sha='f14f19666c6209291571bdb62e6dc53418a50922';
 const target='https://zium-gstack-probe.onrender.com/fixture';
 const marker='ZIUM GSTACK FIXTURE V3';
 const fixture='<!doctype html><html lang="en"><meta charset="utf-8"><title>ZIUM GSTACK FIXTURE V3</title><h1>ZIUM GSTACK FIXTURE V3</h1><label for="number">Number</label><input id="number" type="number"><button id="apply" type="button" onclick="document.getElementById(\'result\').textContent=String(Number(document.getElementById(\'number\').value)+1)">Apply</button><output id="result">pending</output></html>';
-let state={engine:'gstack',upstream_sha:sha,probe_version:5,status:'ready',passed:false};
+let state={engine:'gstack',upstream_sha:sha,probe_version:6,status:'ready',passed:false};
 let started=false,active=false,ownerJob=null,ownerRuns=0,lastOwnerStart=0;
 function memory(){try{return Number(fs.readFileSync('/sys/fs/cgroup/memory.current','utf8').trim())}catch{return null}}
 async function cli(args){return exec('bun',['run','browse/src/cli.ts',...args],{cwd:'/opt/gstack',timeout:40000,maxBuffer:256*1024,env:{...Object.fromEntries(Object.entries(process.env).filter(([k])=>!['GSTACK_OWNER_TOKEN','RENDER_API_KEY','OPENAI_API_KEY'].includes(k))),BROWSE_PUBLIC_ONLY:'1',BROWSE_SESSION:'zium-single-session',BROWSE_PARENT_PID:'0'}})}
@@ -33,6 +33,7 @@ async function run(){
   state={...state,status:passed?'passed':'failed',passed,stage,checks,elapsed_ms:Date.now()-start,memory_bytes:memory()};
  }catch(e){state={...state,status:'failed',passed:false,stage,checks,exit_code:typeof e.code==='number'?e.code:null,timeout:e.killed===true,elapsed_ms:Date.now()-start,memory_bytes:memory()};}
  finally{try{await cli(['stop']);state.stop='completed'}catch{state.stop='unverified'}active=false;console.log(JSON.stringify(state));}
+ if(state.passed&&state.stop==='completed')await verifyOwnerReader();
 }
 const ownerToken=process.env.GSTACK_OWNER_TOKEN||'';
 function authorized(value){
@@ -84,6 +85,59 @@ function ownerCall(name,args){
  void ownerRead(ownerJob);return ownerJob;
 }
 console.log(JSON.stringify({event:'owner_auth_selfcheck',configured:ownerToken.length>=48,missing_rejected:!authorized(undefined),wrong_rejected:!authorized('Bearer invalid'),configured_key_accepted:ownerToken.length>=48&&authorized('Bearer '+ownerToken)}));
+async function verifyOwnerReader(){
+ // Fixed synthetic integration test. Never accepts a URL or credential from the public caller.
+ if(state.owner_verification)return;
+ const proof={status:'running',checks:{}};
+ state.owner_verification=proof;
+ const q=proof.checks;
+ const endpoint='http://127.0.0.1:'+Number(process.env.PORT||10000)+'/owner-mcp';
+ let seq=0;
+ async function rpc(method,params,auth='valid'){
+  const headers={'Content-Type':'application/json','Accept':'application/json, text/event-stream'};
+  if(auth!=='missing')headers.Authorization='Bearer '+(auth==='valid'?ownerToken:'invalid-test-key');
+  const res=await fetch(endpoint,{method:'POST',headers,body:JSON.stringify({jsonrpc:'2.0',id:++seq,method,params}),signal:AbortSignal.timeout(10000)});
+  return {code:res.status,body:res.status===200?await res.json():null};
+ }
+ async function call(name,args){
+  const r=await rpc('tools/call',{name,arguments:args});
+  if(r.code!==200||!r.body?.result?.content?.[0]?.text)throw Error('rpc_failed');
+  return JSON.parse(r.body.result.content[0].text);
+ }
+ try{
+  if(ownerToken.length<48||active||ownerJob)throw Error('verification_unavailable');
+  q.missing_key=(await rpc('tools/list',{},'missing')).code===401;
+  q.wrong_key=(await rpc('tools/list',{},'wrong')).code===401;
+  const init=await rpc('initialize',{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'owner-selfcheck',version:'1'}});
+  q.authenticated_initialize=init.code===200&&init.body?.result?.serverInfo?.name==='zium-gstack-probe';
+  const list=await rpc('tools/list',{});
+  q.owner_tools=list.code===200&&list.body?.result?.tools?.map(t=>t.name).sort().join(',')==='gstack_read_public,gstack_read_result';
+  q.local_rejected=(await call('gstack_read_public',{url:'https://localhost/',request_id:'test-local-01'})).error==='public_https_required_no_credentials';
+  q.ip_rejected=(await call('gstack_read_public',{url:'https://127.0.0.1/',request_id:'test-ip-001'})).error==='public_https_required_no_credentials';
+  q.credential_url_rejected=(await call('gstack_read_public',{url:'https://example.com/?token=synthetic',request_id:'test-secret-01'})).error==='public_https_required_no_credentials';
+  if(Object.values(q).some(v=>!v))throw Error('preflight_failed');
+  const id='gstack-fixed-owner-read-v6',url='https://www.iana.org/help/example-domains';
+  let job=await call('gstack_read_public',{url,request_id:id});
+  q.actual_start=job.status==='running';
+  q.idempotent=(await call('gstack_read_public',{url,request_id:id})).request_id===id;
+  q.id_conflict=(await call('gstack_read_public',{url:'https://example.com/',request_id:id})).error==='request_id_conflict';
+  q.concurrent_rejected=(await call('gstack_read_public',{url:'https://example.com/',request_id:'fixed-busy-test-v6'})).error==='busy';
+  for(let i=0;i<36&&job.status==='running';i++){
+   await new Promise(resolve=>setTimeout(resolve,1500));
+   job=await call('gstack_read_result',{request_id:id});
+  }
+  q.actual_completed=job.status==='completed';
+  const data=job.result||{};
+  q.expected_url=typeof data.final_url==='string'&&new URL(data.final_url).hostname==='www.iana.org'&&new URL(data.final_url).pathname.replace(/\/$/,'')==='/help/example-domains';
+  q.expected_title=typeof data.title==='string'&&/example domains/i.test(data.title);
+  q.page_content=typeof data.text==='string'&&data.text.length>50&&/example/i.test(data.text);
+  q.snapshot=typeof data.snapshot==='string'&&data.snapshot.length>40;
+  q.stop=job.stop==='completed';
+  proof.elapsed_ms=job.elapsed_ms??null;proof.memory_bytes=job.memory_bytes??null;
+  proof.status=Object.values(q).every(Boolean)?'passed':'failed';
+ }catch{proof.status='failed';}
+ console.log(JSON.stringify({event:'owner_http_integration_test',...proof}));
+}
 const tools=[
  {name:'gstack_status',description:'Read the current actual GStack fixed-fixture execution evidence. Does not launch the browser.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true}},
  {name:'gstack_run_fixture',description:'Run the fixed public synthetic GStack input/click fixture once per container, then return cached evidence on subsequent requests. No arbitrary URL, credentials or external mutations.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false}}
@@ -100,7 +154,7 @@ async function mcp(req,res,owner=false){
  let q;try{q=JSON.parse(Buffer.concat(chunks).toString('utf8'))}catch{return reply(res,null,null,{code:-32700,message:'Parse error'})}
  if(!q||q.jsonrpc!=='2.0'||typeof q.method!=='string'||Array.isArray(q))return reply(res,q?.id??null,null,{code:-32600,message:'Invalid Request'});
  if(q.id===undefined){res.writeHead(202);return res.end()}
- if(q.method==='initialize'){const supported=['2025-03-26','2025-06-18','2025-11-25'];return reply(res,q.id,{protocolVersion:supported.includes(q.params?.protocolVersion)?q.params.protocolVersion:'2025-03-26',capabilities:{tools:{listChanged:false}},serverInfo:{name:'zium-gstack-probe',version:'0.5.0'}})}
+ if(q.method==='initialize'){const supported=['2025-03-26','2025-06-18','2025-11-25'];return reply(res,q.id,{protocolVersion:supported.includes(q.params?.protocolVersion)?q.params.protocolVersion:'2025-03-26',capabilities:{tools:{listChanged:false}},serverInfo:{name:'zium-gstack-probe',version:'0.5.1'}})}
  if(q.method==='ping')return reply(res,q.id,{});
  if(q.method==='tools/list')return reply(res,q.id,{tools:exposed});
  if(q.method==='tools/call'){
