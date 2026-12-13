@@ -1,5 +1,0 @@
-gateway/node_modules/
-gateway/.wrangler/
-gateway/wrangler.deploy.json
-mobile-work-results/
-*.zip
